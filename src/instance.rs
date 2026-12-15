@@ -102,12 +102,13 @@ pub fn update_event_info(state: &mut InstanceState, event: &ApiEvent) {
     };
 }
 
-pub fn record_asset(state: &mut InstanceState, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>) {
+pub fn record_asset(state: &mut InstanceState, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>, sha256: Option<&str>) {
     state.assets.entry(kind.to_string()).or_default().insert(
         asset_id.to_string(),
         AssetRecord {
             file_name: file_name.to_string(),
             file_url: file_url.map(str::to_string),
+            sha256: sha256.filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()),
             installed_at: Some(crate::time::now_iso8601()),
         },
     );
@@ -171,6 +172,7 @@ fn key(target_path: &str) -> String {
 pub enum DownloadReason {
     Missing,
     ChangedUrl,
+    ChangedHash,
 }
 
 #[derive(Clone, Debug)]
@@ -184,7 +186,7 @@ pub struct AssetDownload {
 
 impl AssetDownload {
     pub fn force(&self) -> bool {
-        self.reason == DownloadReason::ChangedUrl
+        matches!(self.reason, DownloadReason::ChangedUrl | DownloadReason::ChangedHash)
     }
 }
 
@@ -320,7 +322,7 @@ fn build_sync_plan_at(event: &ApiEvent, game_dir: &Path, state: &InstanceState, 
                 recorded_kind.and_then(|k| k.get(&asset_id))
             });
 
-            if !target.as_ref().map(|p| p.exists()).unwrap_or(false) {
+            let Some(target_path) = target.as_ref().filter(|path| path.exists()) else {
                 plan.downloads.push(AssetDownload {
                     kind: kind.to_string(),
                     asset: asset.clone(),
@@ -329,24 +331,52 @@ fn build_sync_plan_at(event: &ApiEvent, game_dir: &Path, state: &InstanceState, 
                     reason: DownloadReason::Missing,
                 });
                 continue;
-            }
+            };
 
-            let recorded_url = record.and_then(|r| r.file_url.as_deref()).unwrap_or("");
-            let advertised_url = asset.file_url.as_str();
+            let mut reason = None;
             if let Some(record) = record {
+                let recorded_url = record.file_url.as_deref().unwrap_or("");
+                let advertised_url = asset.file_url.as_str();
                 if record.file_name == file_name
                     && !recorded_url.is_empty()
                     && !advertised_url.is_empty()
                     && recorded_url != advertised_url
                 {
-                    plan.downloads.push(AssetDownload {
-                        kind: kind.to_string(),
-                        asset: asset.clone(),
-                        asset_id,
-                        file_name,
-                        reason: DownloadReason::ChangedUrl,
-                    });
+                    reason = Some(DownloadReason::ChangedUrl);
                 }
+            }
+
+            // A locally hosted file can be replaced without changing its name
+            // or URL. Compare the advertised content hash with the recorded
+            // one, or with the bytes on disk for installs from older launchers.
+            if reason.is_none() {
+                let advertised_sha = asset.sha256.trim();
+                if !advertised_sha.is_empty() {
+                    let recorded_sha = record
+                        .filter(|r| r.file_name == file_name)
+                        .and_then(|r| r.sha256.as_deref())
+                        .map(str::trim)
+                        .filter(|sha| !sha.is_empty());
+                    let matches = match recorded_sha {
+                        Some(sha) => sha.eq_ignore_ascii_case(advertised_sha),
+                        None => crate::sha256::hex_file(target_path)
+                            .map(|sha| sha.eq_ignore_ascii_case(advertised_sha))
+                            .unwrap_or(false),
+                    };
+                    if !matches {
+                        reason = Some(DownloadReason::ChangedHash);
+                    }
+                }
+            }
+
+            if let Some(reason) = reason {
+                plan.downloads.push(AssetDownload {
+                    kind: kind.to_string(),
+                    asset: asset.clone(),
+                    asset_id,
+                    file_name,
+                    reason,
+                });
             }
         }
 
@@ -693,19 +723,39 @@ fn apply_config_actions(
     }
 }
 
+fn advertised_asset_sha(asset: &ApiMod, previous: Option<&AssetRecord>, target: &Path) -> Option<String> {
+    let advertised = asset.sha256.trim();
+    if advertised.is_empty() {
+        return None;
+    }
+    let already_recorded = previous
+        .filter(|record| record.file_name == asset.file_name)
+        .and_then(|record| record.sha256.as_deref())
+        .map(str::trim)
+        .filter(|sha| sha.eq_ignore_ascii_case(advertised))
+        .is_some();
+    if already_recorded {
+        return Some(advertised.to_ascii_lowercase());
+    }
+    crate::sha256::hex_file(target)
+}
+
 fn record_instance_assets(event: &ApiEvent, game_dir: &Path, state: &mut InstanceState, event_id: &str, failed_assets: &BTreeSet<(String, String)>, manifest_path: &Path) {
     let global = manifest::load_manifest_at(manifest_path);
     for kind in KINDS {
         let Some(assets) = assets_for(event, kind) else { continue };
         let mut records = BTreeMap::new();
         for asset in assets {
-            if !paths::safe_asset_target(game_dir, kind, &asset.file_name).map(|p| p.is_file()).unwrap_or(false) {
+            let Some(target_path) = paths::safe_asset_target(game_dir, kind, &asset.file_name) else {
+                continue;
+            };
+            if !target_path.is_file() {
                 continue;
             }
             let asset_id = manifest::asset_id_for(&asset, 0);
             if failed_assets.contains(&(kind.to_string(), asset.file_name.clone())) {
                 // An old file surviving a failed forced download is not the
-                // advertised revision. Keep its old URL so the next sync retries.
+                // advertised revision. Keep its old URL/hash so the next sync retries.
                 let previous = get_asset_record(state, kind, &asset_id).or_else(|| {
                     global.events.get(event_id).and_then(|e| e.get(kind)).and_then(|k| k.get(&asset_id))
                 });
@@ -714,12 +764,16 @@ fn record_instance_assets(event: &ApiEvent, game_dir: &Path, state: &mut Instanc
                 }
                 continue;
             }
-            record_asset(state, kind, &asset_id, &asset.file_name, Some(&asset.file_url));
+            let previous = get_asset_record(state, kind, &asset_id).or_else(|| {
+                global.events.get(event_id).and_then(|e| e.get(kind)).and_then(|k| k.get(&asset_id))
+            });
+            let sha256 = advertised_asset_sha(&asset, previous, &target_path);
+            record_asset(state, kind, &asset_id, &asset.file_name, Some(&asset.file_url), sha256.as_deref());
             if let Some(record) = get_asset_record(state, kind, &asset_id) {
                 records.insert(asset_id.clone(), record.clone());
             }
             if !event_id.is_empty() {
-                let _ = manifest::record_installed_at(manifest_path, event_id, kind, &asset_id, &asset.file_name, Some(&asset.file_url));
+                let _ = manifest::record_installed_at(manifest_path, event_id, kind, &asset_id, &asset.file_name, Some(&asset.file_url), sha256.as_deref());
             }
         }
         replace_assets(state, kind, records);
@@ -911,9 +965,9 @@ mod tests {
             }], ..Default::default() };
             let mut state = empty_state();
             if global_only {
-                manifest::record_installed_at(&manifest_path, "event", "mods", "asset", "mod.jar", Some("old-url")).unwrap();
+                manifest::record_installed_at(&manifest_path, "event", "mods", "asset", "mod.jar", Some("old-url"), None).unwrap();
             } else {
-                record_asset(&mut state, "mods", "asset", "mod.jar", Some("old-url"));
+                record_asset(&mut state, "mods", "asset", "mod.jar", Some("old-url"), None);
             }
             save_state(&state, &game).unwrap();
             let plan = build_sync_plan_at(&event, &game, &state, &manifest_path);
@@ -949,7 +1003,7 @@ mod tests {
             id: "asset".into(), file_name: "mod.jar".into(), file_url: url.clone(), ..Default::default()
         }], ..Default::default() };
         let mut state = empty_state();
-        record_asset(&mut state, "mods", "asset", "mod.jar", Some("old-url"));
+        record_asset(&mut state, "mods", "asset", "mod.jar", Some("old-url"), None);
         save_state(&state, &game).unwrap();
         let plan = build_sync_plan_at(&event, &game, &state, &manifest_path);
         let result = apply_event_sync_at(&event, &game, &plan, SyncCallbacks::default(), &manifest_path);
@@ -961,6 +1015,48 @@ mod tests {
         assert_eq!(get_asset_record(&state, "mods", "asset").unwrap().file_url.as_deref(), Some(url.as_str()));
         assert_eq!(manifest::load_manifest_at(&manifest_path).events["event"]["mods"]["asset"].file_url.as_deref(), Some(url.as_str()));
         assert!(!build_sync_plan_at(&event, &game, &state, &manifest_path).pending());
+    }
+
+    #[test]
+    fn same_name_and_url_content_change_is_detected_and_applied() {
+        for legacy_record in [false, true] {
+            let temp = TempDir::new();
+            let game = temp.0.join("game");
+            let manifest_path = temp.0.join("manifest.json");
+            fs::create_dir_all(game.join("mods")).unwrap();
+            fs::write(game.join("mods/cobblepass5.jar"), b"old version").unwrap();
+
+            let (url, server) = download::tests::serve_once(b"new version");
+            let new_sha = crate::sha256::hex_bytes(b"new version");
+            let event = ApiEvent { id: "event".into(), mods: vec![ApiMod {
+                id: "cobblepass".into(),
+                file_name: "cobblepass5.jar".into(),
+                file_url: url.clone(),
+                sha256: new_sha.clone(),
+                ..Default::default()
+            }], ..Default::default() };
+
+            let mut state = empty_state();
+            let recorded_sha = if legacy_record { None } else { Some(crate::sha256::hex_bytes(b"old version")) };
+            record_asset(&mut state, "mods", "cobblepass", "cobblepass5.jar", Some(&url), recorded_sha.as_deref());
+            save_state(&state, &game).unwrap();
+
+            let plan = build_sync_plan_at(&event, &game, &state, &manifest_path);
+            assert_eq!(plan.downloads.len(), 1);
+            assert_eq!(plan.downloads[0].reason, DownloadReason::ChangedHash);
+            assert!(plan.downloads[0].force());
+
+            let result = apply_event_sync_at(&event, &game, &plan, SyncCallbacks::default(), &manifest_path);
+            server.join().unwrap();
+            assert!(result.ok());
+            assert_eq!(result.downloaded, 1);
+            assert_eq!(fs::read(game.join("mods/cobblepass5.jar")).unwrap(), b"new version");
+
+            let state = load_state(&game);
+            assert_eq!(get_asset_record(&state, "mods", "cobblepass").unwrap().sha256.as_deref(), Some(new_sha.as_str()));
+            assert_eq!(manifest::load_manifest_at(&manifest_path).events["event"]["mods"]["cobblepass"].sha256.as_deref(), Some(new_sha.as_str()));
+            assert!(!build_sync_plan_at(&event, &game, &state, &manifest_path).pending());
+        }
     }
 
     #[test]

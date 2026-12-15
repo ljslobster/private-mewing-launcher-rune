@@ -20,6 +20,9 @@ pub const SCHEMA_VERSION: u64 = 1;
 pub struct AssetRecord {
     pub file_name: String,
     pub file_url: Option<String>,
+    /// SHA-256 of the bytes that were installed. `None` for records written by
+    /// older launcher versions.
+    pub sha256: Option<String>,
     pub installed_at: Option<String>,
 }
 
@@ -89,11 +92,11 @@ fn save_manifest_unlocked(manifest: &Manifest, path: &Path) -> std::io::Result<(
     fs::rename(&tmp, path)
 }
 
-pub fn record_installed(event_id: &str, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>) {
-    let _ = record_installed_at(&paths::manifest_path(), event_id, kind, asset_id, file_name, file_url);
+pub fn record_installed(event_id: &str, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>, sha256: Option<&str>) {
+    let _ = record_installed_at(&paths::manifest_path(), event_id, kind, asset_id, file_name, file_url, sha256);
 }
 
-pub(crate) fn record_installed_at(path: &Path, event_id: &str, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>) -> std::io::Result<()> {
+pub(crate) fn record_installed_at(path: &Path, event_id: &str, kind: &str, asset_id: &str, file_name: &str, file_url: Option<&str>, sha256: Option<&str>) -> std::io::Result<()> {
     if event_id.is_empty() {
         return Ok(());
     }
@@ -110,6 +113,7 @@ pub(crate) fn record_installed_at(path: &Path, event_id: &str, kind: &str, asset
             AssetRecord {
                 file_name: file_name.to_string(),
                 file_url: file_url.map(str::to_string),
+                sha256: sha256.filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()),
                 installed_at: Some(crate::time::now_iso8601()),
             },
         );
@@ -195,6 +199,10 @@ pub fn plan_asset_updates(event_id: &str, kind: &str, assets: &[ApiMod], local_f
         .and_then(|e| e.get(kind))
         .unwrap_or(&empty);
 
+    plan_asset_updates_with_records(recorded, kind, assets, local_files)
+}
+
+fn plan_asset_updates_with_records(recorded: &KindRecords, kind: &str, assets: &[ApiMod], local_files: &[String]) -> Vec<AssetUpdate> {
     let local_set: BTreeSet<&str> = local_files.iter().map(String::as_str).collect();
     let mut updates = Vec::new();
     let mut claimed: BTreeSet<String> = BTreeSet::new();
@@ -206,13 +214,19 @@ pub fn plan_asset_updates(event_id: &str, kind: &str, assets: &[ApiMod], local_f
         let new_file_name = asset.file_name.clone();
         let asset_id = asset_id_for(asset, index);
         let needs_download = !local_set.contains(new_file_name.as_str());
+        let advertised_sha = asset.sha256.trim();
 
         if let Some(record) = recorded.get(&asset_id) {
             let recorded_file = record.file_name.clone();
-            let is_update = !recorded_file.is_empty() && recorded_file != new_file_name;
+            let recorded_sha = record.sha256.as_deref().unwrap_or("").trim();
+            let file_changed = !recorded_file.is_empty() && recorded_file != new_file_name;
+            let content_changed = !advertised_sha.is_empty()
+                && !recorded_sha.is_empty()
+                && !recorded_sha.eq_ignore_ascii_case(advertised_sha);
+            let is_update = file_changed || content_changed;
             let mut stale = None;
             let already_claimed = claimed.contains(&recorded_file);
-            if is_update && local_set.contains(recorded_file.as_str()) && recorded_file != new_file_name {
+            if file_changed && local_set.contains(recorded_file.as_str()) {
                 if !already_claimed {
                     stale = Some(recorded_file.clone());
                     claimed.insert(recorded_file.clone());
@@ -225,7 +239,7 @@ pub fn plan_asset_updates(event_id: &str, kind: &str, assets: &[ApiMod], local_f
                     kind: kind.to_string(),
                     new_file_name,
                     stale_file_name: stale.clone(),
-                    needs_download,
+                    needs_download: needs_download || content_changed,
                     ambiguous: stale.is_none() && already_claimed,
                     migrated: false,
                 });
@@ -316,7 +330,7 @@ mod tests {
                     barrier.wait();
                     for item in 0..4 {
                         let id = format!("{worker}-{item}");
-                        record_installed_at(path, "test-event", "mods", &id, &format!("{id}.jar"), Some("test-url")).unwrap();
+                        record_installed_at(path, "test-event", "mods", &id, &format!("{id}.jar"), Some("test-url"), None).unwrap();
                     }
                 });
             }
@@ -339,5 +353,55 @@ mod tests {
         assert_eq!(normalize_asset_key("athena-fabric-1.21-4.0.3.jar"), "athena");
         assert_eq!(normalize_asset_key("athena-fabric-1.21.1-4.0.5.jar"), "athena");
         assert_eq!(normalize_asset_key("Cobblemon-fabric-1.8.4+1.21.1.jar"), "cobblemon");
+    }
+
+    #[test]
+    fn content_hash_change_is_reported_even_when_the_name_and_url_match() {
+        let mut records = KindRecords::new();
+        records.insert(
+            "cobblepass".into(),
+            AssetRecord {
+                file_name: "cobblepass5.jar".into(),
+                file_url: Some("same-url".into()),
+                sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                installed_at: None,
+            },
+        );
+        let asset = ApiMod {
+            id: "cobblepass".into(),
+            file_name: "cobblepass5.jar".into(),
+            file_url: "same-url".into(),
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            ..Default::default()
+        };
+        let updates = plan_asset_updates_with_records(&records, "mods", &[asset], &["cobblepass5.jar".into()]);
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].needs_download);
+        assert_eq!(updates[0].stale_file_name, None);
+        assert_eq!(get_update_button_label(&updates), Some("Update mods"));
+    }
+
+    #[test]
+    fn unchanged_content_hash_is_not_an_update() {
+        let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let mut records = KindRecords::new();
+        records.insert(
+            "cobblepass".into(),
+            AssetRecord {
+                file_name: "cobblepass5.jar".into(),
+                file_url: Some("same-url".into()),
+                sha256: Some(sha.into()),
+                installed_at: None,
+            },
+        );
+        let asset = ApiMod {
+            id: "cobblepass".into(),
+            file_name: "cobblepass5.jar".into(),
+            file_url: "same-url".into(),
+            sha256: sha.into(),
+            ..Default::default()
+        };
+        let updates = plan_asset_updates_with_records(&records, "mods", &[asset], &["cobblepass5.jar".into()]);
+        assert!(updates.is_empty());
     }
 }

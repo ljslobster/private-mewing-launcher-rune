@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = "Private Mewing Launcher";
-pub const APP_VERSION: &str = "2.0.2";
+pub const APP_VERSION: &str = "2.0.3";
 pub const EVENTS_URL: &str = "https://private-mewing-launcher-api.vercel.app/events";
 pub const LAUNCHER_LATEST_URL: &str = "https://private-mewing-launcher-api.vercel.app/launcher/latest";
 
@@ -44,6 +44,10 @@ pub struct ApiMod {
     pub file_name: String,
     #[serde(default)]
     pub file_url: String,
+    /// Optional content hash advertised by the API. When present, the launcher
+    /// re-downloads the file if the bytes on disk do not match.
+    #[serde(default)]
+    pub sha256: String,
     #[serde(default)]
     pub thumbnail: String,
 }
@@ -186,7 +190,7 @@ pub fn fallback_event() -> ApiEvent {
         fabric_version: "1.21.1".into(),
         current_event: true,
         mods: names.iter().map(|(id, file)| ApiMod {
-            id: (*id).into(), file_name: (*file).into(), file_url: String::new(), thumbnail: String::new(),
+            id: (*id).into(), file_name: (*file).into(), ..Default::default()
         }).collect(),
         resource_packs: vec![ApiMod {
             id: "ATM x MSD [v5.0].zip".into(),
@@ -290,5 +294,21 @@ mod tests {
         assert!(parse_version("2.0.10") > parse_version("2.0.9"));
         assert!(parse_version("2.0.0") > parse_version("1.99.99"));
         assert_eq!(parse_version("latest"), None);
+    }
+
+    #[test]
+    fn event_payload_keeps_advertised_hashes() {
+        let payload: ApiEvent = serde_json::from_value(serde_json::json!({
+            "id": "cobblepass-5",
+            "title": "CobblePass 5",
+            "mods": [{
+                "id": "CobblePass 5",
+                "file_name": "cobblepass5.jar",
+                "file_url": "https://example.test/mods/cobblepass5.jar",
+                "sha256": "b452f254aeccb6d30517f6822d9bef3c3da3fc22dfa2f9b5934f5df2c2d23798"
+            }],
+            "resource_packs": []
+        })).unwrap();
+        assert_eq!(payload.mods[0].sha256, "b452f254aeccb6d30517f6822d9bef3c3da3fc22dfa2f9b5934f5df2c2d23798");
     }
 }

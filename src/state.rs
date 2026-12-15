@@ -338,7 +338,7 @@ impl AppState {
                 &|asset, received, total| report_progress(&handle, &asset.file_name, received, total));
             if failed == 0 {
                 let mut state = instance::load_state(&game);
-                instance::record_asset(&mut state, kind, &manifest::asset_id_for(&asset, index), &asset.file_name, Some(&asset.file_url));
+                instance::record_asset(&mut state, kind, &manifest::asset_id_for(&asset, index), &asset.file_name, Some(&asset.file_url), (!asset.sha256.is_empty()).then_some(asset.sha256.as_str()));
                 if instance::save_state(&state, &game).is_err() { failed += 1; }
             }
             handle.update(move |s, _| {

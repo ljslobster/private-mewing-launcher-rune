@@ -190,14 +190,23 @@ pub(crate) fn download_assets_at(
         if asset.file_name.is_empty() {
             continue;
         }
-        if paths::safe_asset_target(game_dir, kind, &asset.file_name).is_none() {
+        let Some(dest) = paths::safe_asset_target(game_dir, kind, &asset.file_name) else {
             invalid += 1;
             asset_cb(asset, false, "unsafe target");
             continue;
-        }
+        };
         if existing.contains(&asset.file_name) && !force_file_names.contains(&asset.file_name) {
+            let expected = asset.sha256.trim();
+            let actual = if expected.is_empty() { None } else { crate::sha256::hex_file(&dest) };
+            let matches = expected.is_empty()
+                || actual.as_deref().map(|sha| sha.eq_ignore_ascii_case(expected)).unwrap_or(false);
+            if !matches {
+                missing.push(asset.clone());
+                continue;
+            }
             already += 1;
-            let _ = manifest::record_installed_at(manifest_path, event_id, kind, &manifest::asset_id_for(asset, 0), &asset.file_name, Some(&asset.file_url));
+            let recorded = actual.or_else(|| (!expected.is_empty()).then(|| expected.to_ascii_lowercase()));
+            let _ = manifest::record_installed_at(manifest_path, event_id, kind, &manifest::asset_id_for(asset, 0), &asset.file_name, Some(&asset.file_url), recorded.as_deref());
             asset_cb(asset, true, "already_exists");
         } else {
             missing.push(asset.clone());
@@ -238,6 +247,16 @@ pub(crate) fn download_assets_at(
                     &mut |_message, _attempt, _max| {},
                 );
                 if ok {
+                    let expected = asset.sha256.trim();
+                    let actual = if expected.is_empty() { None } else { crate::sha256::hex_file(&dest) };
+                    let verified = expected.is_empty()
+                        || actual.as_deref().map(|sha| sha.eq_ignore_ascii_case(expected)).unwrap_or(false);
+                    if !verified {
+                        let _ = fs::remove_file(&dest);
+                        asset_cb(&asset, false, "checksum mismatch");
+                        continue;
+                    }
+                    let recorded = actual.or_else(|| (!expected.is_empty()).then(|| expected.to_ascii_lowercase()));
                     let _ = manifest::record_installed_at(
                         manifest_path,
                         event_id,
@@ -245,6 +264,7 @@ pub(crate) fn download_assets_at(
                         &manifest::asset_id_for(&asset, 0),
                         &asset.file_name,
                         Some(&asset.file_url),
+                        recorded.as_deref(),
                     );
                     *succeeded.lock().unwrap() += 1;
                     asset_cb(&asset, true, "downloaded");
@@ -317,7 +337,8 @@ pub(crate) mod tests {
         let game = temp.0.join("game");
         let manifest_path = temp.0.join("manifest.json");
         let (url, server) = serve_once(b"asset contents");
-        let asset = ApiMod { id: "asset-id".into(), file_name: "mod.jar".into(), file_url: url.clone(), ..Default::default() };
+        let sha256 = crate::sha256::hex_bytes(b"asset contents");
+        let asset = ApiMod { id: "asset-id".into(), file_name: "mod.jar".into(), file_url: url.clone(), sha256: sha256.clone(), ..Default::default() };
         let call = |expected| {
             assert_eq!(download_assets_at(std::slice::from_ref(&asset), "mods", &game, "event", &BTreeSet::new(),
                 &|_, ok, status| { assert!(ok); assert_eq!(status, expected); }, &|_, _, _| {}, &manifest_path), (1, 0));
@@ -327,5 +348,28 @@ pub(crate) mod tests {
         call("already_exists");
         assert_eq!(fs::read(game.join("mods/mod.jar")).unwrap(), b"asset contents");
         assert_eq!(manifest::load_manifest_at(&manifest_path).events["event"]["mods"]["asset-id"].file_url.as_deref(), Some(url.as_str()));
+        assert_eq!(manifest::load_manifest_at(&manifest_path).events["event"]["mods"]["asset-id"].sha256.as_deref(), Some(sha256.as_str()));
+    }
+
+    #[test]
+    fn advertised_hash_mismatch_fails_and_discards_the_download() {
+        let temp = TempDir::new();
+        let game = temp.0.join("game");
+        let manifest_path = temp.0.join("manifest.json");
+        let (url, server) = serve_once(b"asset contents");
+        let asset = ApiMod {
+            id: "asset-id".into(),
+            file_name: "mod.jar".into(),
+            file_url: url,
+            sha256: crate::sha256::hex_bytes(b"different contents"),
+            ..Default::default()
+        };
+        let result = download_assets_at(std::slice::from_ref(&asset), "mods", &game, "event", &BTreeSet::new(),
+            &|_, ok, status| { assert!(!ok); assert_eq!(status, "checksum mismatch"); },
+            &|_, _, _| {}, &manifest_path);
+        server.join().unwrap();
+        assert_eq!(result, (0, 1));
+        assert!(!game.join("mods/mod.jar").exists());
+        assert!(!manifest_path.exists());
     }
 }
