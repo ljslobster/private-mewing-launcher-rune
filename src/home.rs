@@ -211,7 +211,7 @@ fn logs_modal(s: &AppState, size: [f32; 2]) -> El {
     let controls = row().h(60.0).px(24.0).gap(10.0).center_y()
         .child(el().key("logs-copy").px(14.0).py(9.0).radius(8.0).fill(theme::c(RAISED)).hover(theme::c(BORDER))
             .role("button").label("Copiar logs").focusable(true)
-            .on_press_tx(|s: &mut AppState, tx| tx.copy(s.logs.join("\n")))
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| tx.copy(s.logs.join("\n")))
             .child(label("Copiar", 12.0, 500.0, theme::white())))
         .child(el().key("logs-clear").px(14.0).py(9.0).radius(8.0).hover(theme::c(RAISED))
             .role("button").label("Limpiar logs").focusable(true)

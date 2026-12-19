@@ -78,7 +78,7 @@ impl Compositor<AppState> for HeroWave {
             FxRenderer::new(f.device, f.format, FxOptions { dither: true })
         });
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(f.device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(f.device, rune::gpu::TextureFormat::Rgba16Float);
         fx.prepare_with_slots(f.device, f.queue, &FxFrame {
             viewport: [f.size.0, f.size.1],
             scale: 1.0,
